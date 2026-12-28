@@ -67,6 +67,7 @@ jobs:
 
       - name: Build Armbian image and packages
         run: |
+          set -o pipefail
           cd armbian-build
           ./compile.sh \
             USERPATCHES_PATH="${GITHUB_WORKSPACE}/armbian-ext" \
