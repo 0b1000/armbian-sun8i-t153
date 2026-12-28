@@ -1,0 +1,175 @@
+name: Armbian Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to create or update (defaults to Armbian baseline)'
+        required: false
+        default: 'v26.11.0-trunk.176'
+
+permissions:
+  contents: write
+
+env:
+  ARMBIAN_TAG: 'v26.11.0-trunk.176'
+  BOARD: 'atk-dlt153s'
+  BRANCH: 'current'
+  RELEASE: 'trixie'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout armbian-sun8i-t153
+        uses: actions/checkout@v7
+        with:
+          path: armbian-ext
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          else
+            TAG="${ARMBIAN_TAG}"
+          fi
+          FAM="armbian-ext/config/sources/families/sun8i-t153.conf"
+          LINUX_VER="$(sed -n 's/.*KERNELBRANCH="tag:\([^"]*\)".*/\1/p' "${FAM}" | head -n 1)"
+          UBOOT_VER="$(sed -n 's/.*BOOTBRANCH="tag:\([^"]*\)".*/\1/p' "${FAM}" | head -n 1)"
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "stamp=${STAMP}" >> "${GITHUB_OUTPUT}"
+          echo "linux_ver=${LINUX_VER}" >> "${GITHUB_OUTPUT}"
+          echo "uboot_ver=${UBOOT_VER}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG}, stamp: ${STAMP} (Armbian ${ARMBIAN_TAG}, Linux ${LINUX_VER}, U-Boot ${UBOOT_VER})"
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout upstream armbian-build
+        run: |
+          git clone --depth=1 --branch "${ARMBIAN_TAG}" https://github.com/armbian/build.git armbian-build
+
+      - name: Build Armbian image and packages
+        run: |
+          cd armbian-build
+          ./compile.sh \
+            USERPATCHES_PATH="${GITHUB_WORKSPACE}/armbian-ext" \
+            BOARD="${BOARD}" \
+            BRANCH="${BRANCH}" \
+            RELEASE="${RELEASE}" \
+            BUILD_MINIMAL=yes \
+            BUILD_DESKTOP=no \
+            KERNEL_CONFIGURE=no \
+            COMPRESS_OUTPUTIMAGE="sha,xz" \
+            PREFER_DOCKER=no \
+            SYNC_CLOCK=no \
+            KERNEL_GIT=shallow \
+            PESTER_TERMINAL=no \
+            < /dev/null 2>&1 | cat
+
+      - name: Stage release artifacts and checksums
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          STAMP: ${{ steps.meta.outputs.stamp }}
+        run: |
+          rm -rf release stage
+          VER="${TAG}-${STAMP}"
+          DEBS_DIR="stage/atk-dlt153s-armbian-debs-${VER}"
+          mkdir -p release "${DEBS_DIR}"
+
+          IMG_XZ="$(find armbian-build/output/images -maxdepth 1 -type f -name '*.img.xz' | head -n 1)"
+          if [ -z "${IMG_XZ}" ]; then
+            echo "ERROR: no .img.xz produced under armbian-build/output/images/" >&2
+            ls -la armbian-build/output/images/ >&2 || true
+            exit 1
+          fi
+          cp -f "${IMG_XZ}" "release/atk-dlt153s-armbian-${RELEASE}-${VER}.img.xz"
+
+          mapfile -t DEBS < <(find armbian-build/output/debs -type f -name '*.deb' | sort)
+          if [ "${#DEBS[@]}" -eq 0 ]; then
+            echo "ERROR: no .deb packages found under armbian-build/output/debs/" >&2
+            exit 1
+          fi
+          for deb in "${DEBS[@]}"; do
+            cp -f "${deb}" "${DEBS_DIR}/"
+          done
+          (cd "${DEBS_DIR}" && sha256sum -- * > SHA256SUMS)
+          XZ_OPT="-T0 -6" tar -C stage -cJf "release/atk-dlt153s-armbian-debs-${VER}.tar.xz" "atk-dlt153s-armbian-debs-${VER}"
+
+          (cd release && sha256sum -- * > "SHA256SUMS-${VER}.txt")
+          rm -rf stage
+          ls -lh release/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          STAMP: ${{ steps.meta.outputs.stamp }}
+          LINUX_VER: ${{ steps.meta.outputs.linux_ver }}
+          UBOOT_VER: ${{ steps.meta.outputs.uboot_ver }}
+        run: |
+          VER="${TAG}-${STAMP}"
+          NOTES="$(mktemp)"
+          cat <<EOF > "${NOTES}"
+          Armbian minimal CLI image and packages for **Alientek ATK-DLT153S (\`sun8i-t153\`)**.
+
+          - **Armbian build**: \`${ARMBIAN_TAG}\` (Debian 13 \`${RELEASE}\`, \`armhf\`)
+          - **Linux**: \`${LINUX_VER}\`
+          - **U-Boot**: \`${UBOOT_VER}\`
+          - **Build**: \`${STAMP}\` UTC (\`${GITHUB_SHA}\`)
+
+          ### Release Assets (verified by \`SHA256SUMS-${VER}.txt\`)
+
+          - **\`atk-dlt153s-armbian-${RELEASE}-${VER}.img.xz\`** — bootable TF / SD card image (single MBR \`ext4\` partition @ sector \`8192\`)
+          - **\`atk-dlt153s-armbian-debs-${VER}.tar.xz\`** — upgradeable \`.deb\` packages (\`linux-image\`, \`linux-dtb\`, \`linux-u-boot\`) and inner \`SHA256SUMS\`
+
+          ### Usage
+
+          Verify downloaded archives:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS-${VER}.txt
+          \`\`\`
+
+          - **TF / SD Card** (replace \`/dev/sdX\` with your card device):
+            \`\`\`bash
+            xz -dc atk-dlt153s-armbian-${RELEASE}-${VER}.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+            \`\`\`
+          - **In-place \`.deb\` upgrade** (on running Armbian):
+            \`\`\`bash
+            tar -xf atk-dlt153s-armbian-debs-${VER}.tar.xz && cd atk-dlt153s-armbian-debs-${VER}
+            sha256sum -c SHA256SUMS
+            sudo dpkg -i linux-image-current-sun8i-t153_*.deb linux-dtb-current-sun8i-t153_*.deb
+            sudo dpkg -i linux-u-boot-atk-dlt153s-current_*.deb
+            sudo bash -c 'source /usr/lib/u-boot/platform_install.sh && write_uboot_platform "\$DIR" /dev/mmcblk0 && sync'
+            sudo reboot
+            \`\`\`
+
+          Full documentation: [\`docs/armbian.md\`](https://github.com/0b1000/manifest-sun8i-t153/blob/main/docs/armbian.md).
+          EOF
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "ATK-DLT153S Armbian ${TAG}" --notes-file "${NOTES}"
+            gh release upload "${TAG}" release/* --clobber
+          else
+            gh release create "${TAG}" release/* \
+              --target "${GITHUB_SHA}" \
+              --title "ATK-DLT153S Armbian ${TAG}" \
+              --notes-file "${NOTES}"
+          fi
+          rm -f "${NOTES}"
